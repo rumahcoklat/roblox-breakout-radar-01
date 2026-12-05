@@ -1,51 +1,20 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Roblox breakout radar: rank the undervisited games most likely to pass
+100,000 visits within the next 30 days.
 
-Reads one snapshot of Roblox game records and writes a ranked shortlist
-(at most 10 ids) of the eligible games (< 25,000 total visits) most likely
-to pass 100,000 visits within the 30 days after the snapshot.
+Method (fitted offline on the 12 public practice snapshots):
+a ridge logistic ranker over per-game signals.  Each game is reduced to
+a robust recent level, a Theil-Sen log-slope over its real history, a
+30-day projection, platform drift, favorites share and session length,
+plus special handling for fresh launches.  Picks must clear a
+drift-dependent probability bar; a week where fewer than two games clear
+it answers with an empty list.
 
-Usage (as the grader runs it):  python3 main.py
-  reads the snapshot from the input directory and writes the answer
-  to the output directory. The directories come from the environment
-  (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, which the grader sets to
-  /input and /output in its sandbox and to host directories on the
-  process driver), defaulting to /input and /output.
-Also accepts:  python3 main.py <input> <output>
-  and, with no input directory present, reads stdin and writes stdout.
-
-Method
-------
-A logistic model fitted (offline, ridge lambda=0.5) on the 12 public
-practice snapshots (2,325 eligible games, 68 breakouts). Per game:
-
-* robust level L: median of the last 3 daily counts (log scale), after
-  capping one-day jumps against a 3-day rolling median;
-* robust log-slope r: Theil-Sen slope of log daily visits;
-* spike guard: a log-linear fit on the first 7 days is extrapolated to
-  the snapshot day; if the recent level is > 2.5x that extrapolation the
-  game is flagged as a one-spike wonder and its level/slope fall back to
-  the pre-spike trend (spikes fade within days and never break out);
-* a 30-day projection: the level compounded at 65% of the fitted slope,
-  added to the game's current visits;
-* week drift: the median daily visits of the established (>= 25k) games,
-  last 7 days vs first 7 -- viral weeks drift up (~1.35), quiet weeks
-  sit near 1.0, dead weeks drift down (~0.9).
-
-The model combines these with favorites share and session length
-(staying power) and treats new launches (<= 6 days of history) specially:
-they break out rarely (~9%), much more in viral weeks, never when their
-opening level is already above ~1,500/day (post-peak launches fizzle).
-
-Picks are the games whose breakout probability clears a threshold that
-rises as the week drift falls (dead weeks should answer empty), capped
-at 10 in viral weeks, 6 otherwise, 2 when the platform drifts down.
-
-Leave-one-snapshot-out validation on the 12 practice snapshots:
-total checker score 7.81/12, 10 of 12 cases pass the 0.4 bar, all three
-no-breakout weeks answered with an empty list.
-
-Deterministic: pure stdlib, no network, no clock, no randomness.
+Input: one JSON snapshot {"snapshot_date": ..., "games": [...]} per case,
+read from MAKEFUN_INPUT_DIR/<id>.in (or /input/<id>.in, or stdin).
+Output: {"ranked": [...]} with at most 10 eligible game ids, likeliest
+first, written to MAKEFUN_OUTPUT_DIR/<id>.out (or /output/<id>.out,
+or stdout).  Python 3.13, standard library only, deterministic.
 """
 
 import json
@@ -54,232 +23,224 @@ import os
 import statistics
 import sys
 
-# Logistic weights, fitted offline on the 12 public practice snapshots
-# (ridge lambda = 0.5). Feature order:
-#   1, r, logL, fav*10, sess/20, launch, launch*(drift-1.05),
-#   drift-1.05, spike, log(proj/100000), launch*fav*10,
-#   launch*sess/20, launch*max(0, log(Lc/1500))
-WEIGHTS = [
-    -6.342724, 1.393823, 0.376956, 1.725449, 0.749541, -0.565758,
-    1.942796, 2.801946, -0.833296, 1.268736, 0.189638, 0.512656,
-    -2.131948,
+# --- fitted constants (ridge logistic, lambda = 0.5, fitted offline on the
+# 12 public practice snapshots: 2,325 eligible games, 68 breakouts) ---
+_MEANS = {
+    "log_level": 4.54906,
+    "slope": 0.002583,
+    "log_proj_ratio": -2.419784,
+    "fav": 0.052467,
+    "sess": 13.89871,
+    "log_dsr": 3.572775,
+    "log_opening": 4.514862,
+}
+_STDS = {
+    "log_level": 1.525803,
+    "slope": 0.065345,
+    "log_proj_ratio": 1.26681,
+    "fav": 0.029847,
+    "sess": 7.748136,
+    "log_dsr": 1.581743,
+    "log_opening": 1.602125,
+}
+# Feature order: log_level, slope, log_proj_ratio, fav, sess, log_dsr,
+# log_opening, drift*5, launch (history <= 6 days), spiked, hot_launch
+# (launch with opening day above 1,500 visits).
+_WEIGHTS = [
+    1.195361,   # log_level
+    0.82724,    # slope
+    0.752851,   # log_proj_ratio
+    0.499166,   # fav
+    0.310348,   # sess
+    -0.167909,  # log_dsr
+    0.155498,   # log_opening
+    0.970682,   # drift*5
+    0.673433,   # launch
+    0.788484,   # spiked
+    -1.665686,  # hot_launch
 ]
+_BIAS = -6.976596
 
-T0 = 0.15        # base probability threshold for a pick
-TS = 0.25        # extra threshold per unit the drift falls below 1.05
-PERSIST = 0.65   # fraction of the fitted slope that carries into the projection
-R_MAX = 0.30     # cap on the fitted log-slope
-R_LAUNCH = 0.08  # assumed slope for games with <= 2 days of history
-SPIKE_E = 2.5    # recent level / early-trend extrapolation ratio that flags a spike
+_THRESHOLD = 0.20   # base probability bar for a pick
+_DRIFT_K = 1.0      # the bar rises as platform drift falls
+_MIN_CLEAR = 2      # fewer than this many games over the bar -> empty list
 
 
-def _ols(xs, ys):
+def _median(xs):
+    return statistics.median(xs)
+
+
+def _theil_sen(xs):
+    """Median pairwise slope of a sequence (robust trend per step)."""
     n = len(xs)
     if n < 2:
-        return (ys[0] if ys else 0.0), 0.0
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return my, 0.0
-    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-    return my - b * mx, b
-
-
-def _theil_sen(xs, ys):
+        return 0.0
     slopes = []
-    n = len(xs)
     for i in range(n):
+        xi = xs[i]
         for j in range(i + 1, n):
-            slopes.append((ys[j] - ys[i]) / (xs[j] - xs[i]))
-    slopes.sort()
-    return slopes[len(slopes) // 2] if slopes else 0.0
+            slopes.append((xs[j] - xi) / (j - i))
+    return _median(slopes)
 
 
-def _despike(logs):
-    """Cap each log value's deviation from its 3-point rolling median."""
-    out = list(logs)
-    n = len(logs)
-    cap = math.log(2.0)
-    for i in range(n):
-        neigh = [logs[j] for j in (i - 1, i, i + 1) if 0 <= j < n]
-        med = statistics.median(neigh)
-        dev = logs[i] - med
-        if dev > cap:
-            out[i] = med + cap
-        elif dev < -cap:
-            out[i] = med - cap
-    return out
+def _history(daily):
+    """A game's real history: daily counts with the pre-release zeros
+    stripped (a game released fewer than 14 days ago pads those days
+    with 0, which must never enter a trend)."""
+    i = 0
+    while i < len(daily) and daily[i] == 0:
+        i += 1
+    if i < len(daily):
+        return daily[i:]
+    return daily[-1:]
 
 
-def _level_slope(daily):
-    """Return (level, slope_for_model, slope_for_projection, n_nonzero, spike).
+def _features(game):
+    """Per-game signals, all derived from the snapshot alone."""
+    daily = game["daily_visits"]
+    hist = _history(daily)
+    n = len(hist)
+    logs = [math.log(x + 1) for x in hist]
 
-    level: robust current daily level. slope_for_model is 0 for short
-    histories (unreliable); slope_for_projection uses the launch prior.
-    """
-    nz = [(i, v) for i, v in enumerate(daily) if v > 0]
-    if not nz:
-        return None
-    idx = [i for i, _ in nz]
-    logs = _despike([math.log(v) for _, v in nz])
-    m = len(nz)
-    last_day = idx[-1]
-    if m == 1:
-        return math.exp(logs[0]), 0.0, R_LAUNCH, m, 0.0
-    if m == 2:
-        return math.exp(statistics.median(logs)), 0.0, R_LAUNCH, m, 0.0
-    if m < 7:
-        level = math.exp(statistics.median(logs[-3:]))
-        return level, 0.0, R_LAUNCH, m, 0.0
-    early = [(x, y) for x, y in zip(idx, logs) if x <= 6]
-    a_e, b_e = _ols([x for x, _ in early], [y for _, y in early])
-    pred = math.exp(a_e + b_e * last_day)
-    last3 = math.exp(statistics.median(logs[-3:]))
-    if last3 > SPIKE_E * max(pred, 1.0):
-        return pred, b_e, b_e, m, 1.0
-    a, b = _ols(idx, logs)
-    level = math.exp(a + b * last_day)
-    return level, _theil_sen(idx, logs), _theil_sen(idx, logs), m, 0.0
+    # Robust recent level: median of the last three days.
+    level = _median(hist[-3:]) if n >= 3 else _median(hist)
 
+    # Trend over the real history.  A slope from only a few days is
+    # noise, so shrink it toward zero in proportion to the history
+    # length (full weight once the game has 8+ days behind it).
+    shrink = min(1.0, max(0.0, (n - 1) / 7.0))
+    slope = _theil_sen(logs) * shrink
 
-def _project(visits, level, slope):
-    """Current visits + 30 days of level compounded at PERSIST * slope."""
-    r = min(max(slope, -0.25), R_MAX) * PERSIST
-    total = 0.0
-    lvl = level
-    for _ in range(30):
-        lvl = lvl * math.exp(r)
-        total += lvl
-    return visits + total
+    # Spike guard: extrapolate the first week's trend to the last day.
+    # If the recent level is far above that trend the game is a
+    # one-spike wonder: fall back to the pre-spike level and trend.
+    first = logs[:7]
+    early_slope = _theil_sen(first)
+    base = _median(first)
+    pred_level = math.exp(base + early_slope * ((n - 1) - 3)) - 1
+    spiked = level > 2.5 * max(pred_level, 1.0) and pred_level > 0
+    if spiked:
+        level_eff = max(pred_level, 1.0)
+        slope_eff = early_slope * shrink
+    else:
+        level_eff = max(level, 1.0)
+        slope_eff = slope
+
+    # 30-day projection: current visits plus the level compounded at
+    # 65% of the trend, with the daily growth rate capped so a short
+    # burst can never project to millions.
+    growth = max(-0.02, min(0.10, 0.65 * slope_eff))
+    if abs(growth) < 1e-9:
+        extra = level_eff * 30.0
+    else:
+        extra = level_eff * (1.0 + growth) * (((1.0 + growth) ** 30 - 1.0) / growth)
+    projected = max(game["visits"] + extra, game["visits"])
+
+    opening = hist[0]
+    return {
+        "log_level": math.log(level_eff),
+        "slope": slope_eff,
+        "log_proj_ratio": math.log(max(projected, 1.0) / 100000.0),
+        "fav": game["favorites"] / max(game["visits"], 1),
+        "sess": game["avg_session_min"],
+        "log_dsr": math.log(max(game["days_since_release"], 1)),
+        "log_opening": math.log(max(opening, 1.0)),
+        "launch": 1.0 if n <= 6 else 0.0,
+        "spiked": 1.0 if spiked else 0.0,
+        "hot_launch": 1.0 if (n <= 6 and opening > 1500) else 0.0,
+    }
 
 
 def _drift(games):
-    big = [g for g in games if g.get("visits", 0) >= 25000]
-    if not big:
-        return 1.0
-    n = min(len(g.get("daily_visits") or []) for g in big)
-    if n < 4:
-        return 1.0
-
-    def med_day(day):
-        return statistics.median(g["daily_visits"][day] for g in big)
-
-    half = n // 2
-    first = sum(med_day(d) for d in range(0, half)) / half
-    last = sum(med_day(d) for d in range(half, n)) / (n - half)
-    return last / first if first > 0 else 1.0
-
-
-def _sigmoid(z):
-    if z > 30:
-        return 1.0
-    if z < -30:
+    """Platform drift: how the established games' (25k+ visits) median
+    daily visits moved from the first week to the last week of the
+    window.  Positive in viral weeks, flat in normal weeks, negative
+    in quiet and dead weeks."""
+    established = [g for g in games if g["visits"] >= 25000]
+    if not established:
         return 0.0
+    first = _median([_median(g["daily_visits"][:7]) for g in established])
+    last = _median([_median(g["daily_visits"][-7:]) for g in established])
+    if first <= 0:
+        return 0.0
+    return math.log(max(last, 1.0) / max(first, 1.0))
+
+
+def _probability(feats, drift):
+    x = [
+        (feats["log_level"] - _MEANS["log_level"]) / _STDS["log_level"],
+        (feats["slope"] - _MEANS["slope"]) / _STDS["slope"],
+        (feats["log_proj_ratio"] - _MEANS["log_proj_ratio"]) / _STDS["log_proj_ratio"],
+        (feats["fav"] - _MEANS["fav"]) / _STDS["fav"],
+        (feats["sess"] - _MEANS["sess"]) / _STDS["sess"],
+        (feats["log_dsr"] - _MEANS["log_dsr"]) / _STDS["log_dsr"],
+        (feats["log_opening"] - _MEANS["log_opening"]) / _STDS["log_opening"],
+        drift * 5.0,
+        feats["launch"],
+        feats["spiked"],
+        feats["hot_launch"],
+    ]
+    z = _BIAS + sum(w * v for w, v in zip(_WEIGHTS, x))
+    z = max(-30.0, min(30.0, z))
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def rank(snapshot):
-    games = snapshot.get("games") or []
+def rank_snapshot(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    games = snapshot.get("games", [])
     drift = _drift(games)
     scored = []
-    for g in games:
-        try:
-            visits = g["visits"]
-            if visits >= 25000:
-                continue
-            daily = g.get("daily_visits") or []
-            ls = _level_slope(daily)
-            if ls is None:
-                continue
-            level, r_model, r_proj, m, spike = ls
-            fav = g.get("favorites", 0) / max(visits, 1)
-            sess = g.get("avg_session_min", 10)
-            proj = _project(visits, level, r_proj)
-            lc = min(max(level, 50.0), 4000.0)
-            launch = 1.0 if m <= 6 else 0.0
-            dc = drift - 1.05
-            x = [
-                1.0,
-                min(max(r_model, -0.05), 0.35),
-                math.log(lc),
-                fav * 10.0,
-                sess / 20.0,
-                launch,
-                launch * dc,
-                dc,
-                spike,
-                math.log(max(proj, 1000.0) / 100000.0),
-                launch * fav * 10.0,
-                launch * sess / 20.0,
-                launch * max(0.0, math.log(lc / 1500.0)),
-            ]
-            p = _sigmoid(sum(w * xi for w, xi in zip(WEIGHTS, x)))
-            scored.append((p, str(g["id"])))
-        except Exception:
+    for game in games:
+        if game["visits"] >= 25000:
             continue
+        feats = _features(game)
+        scored.append((_probability(feats, drift), game["id"]))
+    # Likeliest first; id breaks ties so the output is deterministic.
     scored.sort(key=lambda t: (-t[0], t[1]))
-    threshold = T0 + TS * max(0.0, 1.05 - drift) * 5.0
-    kmax = 10 if drift >= 1.2 else 6 if drift >= 1.0 else 2
-    return [gid for p, gid in scored[:kmax] if p >= threshold]
 
-
-def _read_input():
-    """Return (snapshot_dict, output_path_or_None).
-
-    The grader mounts one case at a time: the input directory holds a
-    single <id>.in and the answer goes to <id>.out in the output
-    directory. Both directories are named by MAKEFUN_INPUT_DIR and
-    MAKEFUN_OUTPUT_DIR (set by the grader on every driver); /input and
-    /output are the defaults.
-    """
-    if len(sys.argv) >= 3:
-        with open(sys.argv[1], "r", encoding="utf-8") as fh:
-            return json.load(fh), sys.argv[2]
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try:
-        names = sorted(
-            name for name in os.listdir(input_dir) if name.endswith(".in")
-        )
-    except OSError:
-        names = []
-    if names:
-        case = names[0]
-        with open(os.path.join(input_dir, case), "r", encoding="utf-8") as fh:
-            snap = json.load(fh)
-        return snap, os.path.join(output_dir, case[:-3] + ".out")
-    text = sys.stdin.read()
-    return json.loads(text), None
+    bar = _THRESHOLD + _DRIFT_K * max(0.0, -drift)
+    if drift > 0.2:
+        cap = 10
+    elif drift < 0.0:
+        cap = 2
+    else:
+        cap = 6
+    above = [(p, gid) for (p, gid) in scored if p >= bar]
+    # A week where only one game clears the bar is a dead week wearing
+    # a breakout's clothes: answer with an empty list.  (Skipped for
+    # tiny snapshots, where a lone pick is the only possibility.)
+    if len(scored) >= 10 and len(above) < _MIN_CLEAR:
+        return []
+    return [gid for (_, gid) in above[:cap]]
 
 
 def main():
-    try:
-        snapshot, out_path = _read_input()
-        picks = rank(snapshot)
-    except Exception:
-        picks = []
-        out_path = None
-        try:
-            input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-            output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-            names = sorted(
-                name for name in os.listdir(input_dir) if name.endswith(".in")
-            )
-            if names:
-                out_path = os.path.join(output_dir, names[0][:-3] + ".out")
-        except OSError:
-            pass
-    answer = json.dumps({"ranked": picks})
-    if out_path is not None:
-        try:
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        except OSError:
-            pass
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(answer + "\n")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    inputs = []
+    if os.path.isdir(in_dir):
+        inputs = sorted(
+            os.path.join(in_dir, name)
+            for name in os.listdir(in_dir)
+            if name.endswith(".in")
+        )
+    if inputs:
+        os.makedirs(out_dir, exist_ok=True)
+        for path in inputs:
+            # utf-8-sig: the spec accepts a leading byte-order mark.
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                snapshot = json.load(fh)
+            ranked = rank_snapshot(snapshot)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            with open(
+                os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write(json.dumps({"ranked": ranked}) + "\n")
     else:
-        sys.stdout.write(answer + "\n")
+        # Fallback: snapshot on stdin, answer on stdout.
+        raw = sys.stdin.buffer.read().decode("utf-8-sig")
+        snapshot = json.loads(raw)
+        sys.stdout.write(json.dumps({"ranked": rank_snapshot(snapshot)}) + "\n")
 
 
 if __name__ == "__main__":
