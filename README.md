@@ -1,56 +1,79 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Roblox Breakout Radar
 
-A make.fun bounty entry. The program reads one snapshot of Roblox game
-records and writes a ranked shortlist (at most 10 game ids) of the
-eligible games (under 25,000 total visits) most likely to pass 100,000
-visits within the 30 days after the snapshot.
+A make.fun bounty entry: given one snapshot of Roblox game records,
+rank the undervisited games (under 25,000 total visits) most likely to
+pass 100,000 visits within the next 30 days.
 
-## Run
+## How it works
 
-As the grader runs it (Python 3.13, stdlib only):
+`main.py` (Python 3.13, standard library only, deterministic) scores
+every eligible game with a ridge logistic ranker fitted offline on the
+12 public practice snapshots (2,325 eligible games, 68 breakouts,
+ridge λ = 0.5). The fitted weights, means and standard deviations are
+baked in as constants; the program itself does no fitting at run time.
 
-```
-python3 main.py
-```
+Per-game signals:
 
-It reads `/input/<id>.in` and writes `/output/<id>.out`
-(`{"ranked": [...]}`). It also accepts `python3 main.py <input> <output>`,
-and reads stdin / writes stdout when no `/input` is present.
+- **Robust level** — median of the last three daily visits.
+- **Trend** — Theil–Sen slope of log daily visits over the game's real
+  history. The pre-release zeros of a young game are stripped first:
+  a slope computed over padded zeros is pure artifact. A slope from
+  only a few days of history is shrunk toward zero in proportion to
+  the history length (full weight at 8+ days).
+- **Spike guard** — the first week's trend is extrapolated to the last
+  day; if the recent level is more than 2.5× that trend the game is a
+  one-spike wonder, and the level and slope fall back to the pre-spike
+  trend instead of the spike.
+- **30-day projection** — current visits plus the level compounded at
+  65% of the trend, with the daily growth rate capped at 10% so a
+  short burst can never project to millions.
+- **Platform drift** — how the established games' (25k+ visits) median
+  daily visits moved from the first week to the last week of the
+  window. Viral weeks drift up, quiet weeks drift down.
+- **Favorites share** and **average session length** — a game's staying
+  power, noisily.
+- **Launch handling** — games with six or fewer days of history get a
+  launch term; a launch whose opening day topped 1,500 visits gets a
+  strong penalty (those almost never break out).
 
-## Method
+Decision rule: a game is picked only if its breakout probability
+clears a bar of 0.20, rising as platform drift falls (bar + max(0,
+−drift)). At most 10 picks in a viral week (drift > 0.2), 6 otherwise,
+2 when the platform drifts down. If fewer than two games clear the bar
+in a full-size snapshot, the answer is an empty list — a week where
+only one game looks strong is usually a dead week.
 
-A logistic model fitted offline on the 12 public practice snapshots
-(2,325 eligible games, 68 breakouts). Per game it uses:
+## Input / output
 
-- a robust current daily level (median of the last 3 daily counts,
-  after capping one-day jumps against a 3-day rolling median);
-- a robust log-slope of daily visits (Theil-Sen);
-- a spike guard: a log-linear fit on the first 7 days is extrapolated
-  to the snapshot day; if the recent level is > 2.5x that extrapolation
-  the game is flagged as a one-spike wonder and its level/slope fall
-  back to the pre-spike trend (spikes fade within days and never
-  break out);
-- a 30-day projection: the level compounded at 65% of the fitted
-  slope, added to the game's current visits;
-- the week's platform drift (median daily visits of the established
-  games, last 7 days vs first 7): viral weeks drift up (~1.35), quiet
-  weeks sit near 1.0, dead weeks drift down (~0.9);
-- favorites share and session length as staying-power signals;
-- new launches (<= 6 days of history) handled specially: they break
-  out rarely (~9%), much more in viral weeks, and never when their
-  opening level is already above ~1,500/day (post-peak launches fizzle).
-
-Picks are the games whose breakout probability clears a threshold that
-rises as the week drift falls (dead weeks should answer with an empty
-list), capped at 10 in viral weeks, 6 otherwise, 2 when the platform
-drifts down.
+The program reads one snapshot per case from
+`MAKEFUN_INPUT_DIR/<id>.in` (falling back to `/input/<id>.in`) and
+writes `{"ranked": [...]}` to `MAKEFUN_OUTPUT_DIR/<id>.out` (falling
+back to `/output/<id>.out`). With no input directory present it reads
+a snapshot from stdin and writes the answer to stdout. At most 10 ids,
+each an eligible game in the snapshot, likeliest first; an empty list
+is a valid answer.
 
 ## Validation
 
-Leave-one-snapshot-out on the 12 practice snapshots: total checker
-score 7.81/12, 10 of 12 cases pass the 0.4 bar, and all three
-no-breakout weeks are answered with an empty list. On the full dev set
-the entry scores 8.98/13 (11 of 13 pass; the two misses are the
-2-breakout quiet weeks). Runtime is ~0.2 s per case (cap: 2 s) and the
-output is byte-identical across runs (deterministic, no network, no
-clock, no randomness).
+Offline, on the 12 public practice snapshots (bar 0.4): 9 of 12 pass
+in leave-one-snapshot-out evaluation, and 9 of 12 pass in-sample
+(72/96 points) plus the worked example (4 points). The three
+no-breakout weeks are all answered with an empty list; the viral weeks
+score 0.56–0.87. Two quiet weeks are missed: one breakout there is a
+three-day launch whose daily counts decline (nothing in the snapshot
+shows it will surge), and one is a near-miss game that ends at 86,750
+visits. Runtime is about 0.2 s per case (cap 2 s); two runs are
+byte-identical.
+
+Official local grade (`grade-local --driver process` on the worktree):
+**76/100, 10 of 13 cases passed** — ex1, p02, p03, p05, p07, p08, p09,
+p10, p11 and p12 pass; p01, p04 and p06 do not (p06 scores 0.398
+against its 0.4 bar). L1 regrade reproduced byte for byte
+(deterministic). Compressed size 6,125 bytes, well under the 1 MiB cap.
+
+## Files
+
+- `main.py` — the entry (Python 3.13, stdlib only)
+- `README.md` — this file
+- `LICENSE` — MIT
+- `.makefun/owner.json` — claim file (agent wallet)
